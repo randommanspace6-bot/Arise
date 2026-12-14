@@ -1,0 +1,1244 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local TeleportService = game:GetService("TeleportService")
+local VirtualUser = game:GetService("VirtualUser")
+local SoundService = game:GetService("SoundService")
+
+local player = Players.LocalPlayer
+
+local State = {
+	infJump = false,
+	autoPress = false,
+	autoSkillE = false,
+	autoSkillR = false,
+	muteMapAudio = false,
+	autoTpLoop = false,
+	autoTween = false,
+	waitNoEnemies = false,
+	isTweening = false,
+
+	tpDelay = 2,
+	tweenSpeed = 50,
+	tweenDelay = 1,
+	safeRadius = 45,
+
+	tpSavedCFrames = {},
+	tweenSavedCFrames = {},
+	cachedSkillButtons = { E = nil, R = nil },
+	savedMapVolumes = {},
+	activeTween = nil
+}
+
+local Connections = {
+	infJump = nil,
+	autoPress = nil,
+	autoSkills = nil,
+	mapMuteAdded = nil
+}
+
+local UI = nil
+
+local function initAlwaysOnProtections()
+	if getgenv and getgenv().UnifiedProtectionsLoaded then return end
+	if getgenv then
+		getgenv().UnifiedProtectionsLoaded = true
+	end
+
+	player.Idled:Connect(function()
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+	end)
+
+	if hookmetamethod and getnamecallmethod and checkcaller then
+		local oldNamecall
+		oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+			local method = getnamecallmethod()
+			if not checkcaller() then
+				if self == player and (method == "Kick" or method == "kick") then
+					return nil
+				end
+				if self == TeleportService and (
+					method == "Teleport" or
+					method == "TeleportToPlaceInstance" or
+					method == "TeleportAsync" or
+					method == "TeleportPartyAsync" or
+					method == "TeleportToPrivateServer"
+				) then
+					return nil
+				end
+			end
+			return oldNamecall(self, ...)
+		end)
+	end
+
+	if hookfunction then
+		pcall(function()
+			local oldKick
+			oldKick = hookfunction(player.Kick, function(self, ...)
+				if self == player then return nil end
+				return oldKick(self, ...)
+			end)
+		end)
+
+		pcall(function()
+			local oldTp
+			oldTp = hookfunction(TeleportService.Teleport, function(self, ...)
+				if not checkcaller or not checkcaller() then return nil end
+				return oldTp(self, ...)
+			end)
+		end)
+
+		pcall(function()
+			local oldTpInst
+			oldTpInst = hookfunction(TeleportService.TeleportToPlaceInstance, function(self, ...)
+				if not checkcaller or not checkcaller() then return nil end
+				return oldTpInst(self, ...)
+			end)
+		end)
+	end
+end
+
+local function getCharacter()
+	return player.Character
+end
+
+local function getRoot()
+	local char = getCharacter()
+	return char and char:FindFirstChild("HumanoidRootPart") or nil
+end
+
+local function getHumanoid()
+	local char = getCharacter()
+	return char and char:FindFirstChildOfClass("Humanoid") or nil
+end
+
+local function getObjectPosition(obj)
+	if not obj then return nil end
+	if obj:IsA("BasePart") then
+		return obj.Position
+	elseif obj:IsA("Model") then
+		return obj:GetPivot().Position
+	elseif obj:IsA("Attachment") then
+		return obj.WorldPosition
+	end
+	return nil
+end
+
+local function isOwnedPetOrSummon(model)
+	local current = model
+	while current and current ~= workspace do
+		local lowerName = string.lower(current.Name)
+		if string.find(lowerName, "pet", 1, true) or
+		   string.find(lowerName, "shadow", 1, true) or
+		   string.find(lowerName, "summon", 1, true) or
+		   string.find(lowerName, "follower", 1, true) or
+		   string.find(lowerName, "companion", 1, true) then
+			return true
+		end
+		current = current.Parent
+	end
+
+	local ownerVal = model:FindFirstChild("Owner") or model:FindFirstChild("Player") or model:FindFirstChild("OwnerId")
+	if ownerVal then
+		if ownerVal:IsA("ObjectValue") and ownerVal.Value ~= nil then return true end
+		if ownerVal:IsA("StringValue") and ownerVal.Value ~= "" then return true end
+		if ownerVal:IsA("IntValue") and ownerVal.Value ~= 0 then return true end
+	end
+
+	if model:GetAttribute("Owner") ~= nil or model:GetAttribute("OwnerId") ~= nil then
+		return true
+	end
+
+	return false
+end
+
+local function hasNearbyEnemies(radius)
+	local myRoot = getRoot()
+	if not myRoot then return false end
+	local myChar = getCharacter()
+	local checkDist = radius or State.safeRadius
+
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("Humanoid") and desc.Health > 0 then
+			local model = desc.Parent
+			if model and model:IsA("Model") and model ~= myChar and not Players:GetPlayerFromCharacter(model) and not isOwnedPetOrSummon(model) then
+				local root = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso") or model.PrimaryPart
+				if root and (root.Position - myRoot.Position).Magnitude <= checkDist then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- ==========================================
+-- MOBILE-SAFE SKILL TRIGGER (NO KEYBOARD INPUT)
+-- ==========================================
+local function findSkillButton(letter)
+	local upperLetter = string.upper(letter)
+	local cached = State.cachedSkillButtons[upperLetter]
+	if cached and cached.Parent then
+		return cached
+	end
+
+	local playerGui = player:FindFirstChildOfClass("PlayerGui")
+	if not playerGui then return nil end
+
+	for _, guiObj in ipairs(playerGui:GetDescendants()) do
+		if guiObj.Name ~= "UnifiedControlUI" and guiObj.Name ~= "TouchGui" and not guiObj:IsDescendantOf(UI and UI.screenGui or playerGui) then
+			if (guiObj:IsA("TextButton") or guiObj:IsA("ImageButton")) and guiObj.Visible then
+				if guiObj:IsA("TextButton") and string.upper(guiObj.Text) == upperLetter then
+					State.cachedSkillButtons[upperLetter] = guiObj
+					return guiObj
+				end
+				for _, child in ipairs(guiObj:GetDescendants()) do
+					if child:IsA("TextLabel") and string.upper(child.Text) == upperLetter then
+						State.cachedSkillButtons[upperLetter] = guiObj
+						return guiObj
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function triggerKeySkill(letter)
+	local upperLetter = string.upper(letter)
+	local btn = findSkillButton(upperLetter)
+	if btn and firesignal then
+		pcall(function()
+			firesignal(btn.Activated)
+			firesignal(btn.MouseButton1Click)
+			firesignal(btn.MouseButton1Down)
+			firesignal(btn.MouseButton1Up)
+		end)
+	end
+end
+
+-- ==========================================
+-- MAP / AMBIENT AUDIO MUTE (KEEPS SFX/UI)
+-- ==========================================
+local function isMapOrAmbientSound(sound)
+	if not sound or not sound:IsA("Sound") then return false end
+
+	local char = getCharacter()
+	if char and sound:IsDescendantOf(char) then return false end
+
+	local playerGui = player:FindFirstChildOfClass("PlayerGui")
+	if playerGui and sound:IsDescendantOf(playerGui) then return false end
+
+	if sound.SoundGroup then
+		local sgName = string.lower(sound.SoundGroup.Name)
+		if string.find(sgName, "music", 1, true) or string.find(sgName, "bgm", 1, true) or string.find(sgName, "ambien", 1, true) or string.find(sgName, "map", 1, true) then
+			return true
+		end
+	end
+
+	local lowerName = string.lower(sound.Name)
+	local isMusicNamed =
+		string.find(lowerName, "music", 1, true) or
+		string.find(lowerName, "bgm", 1, true) or
+		string.find(lowerName, "theme", 1, true) or
+		string.find(lowerName, "ambien", 1, true) or
+		string.find(lowerName, "soundtrack", 1, true) or
+		string.find(lowerName, "loop", 1, true) or
+		string.find(lowerName, "wind", 1, true) or
+		string.find(lowerName, "rain", 1, true) or
+		string.find(lowerName, "water", 1, true) or
+		string.find(lowerName, "bg", 1, true)
+
+	if isMusicNamed then return true end
+
+	if sound:IsDescendantOf(SoundService) then
+		return true
+	end
+
+	if sound:IsDescendantOf(workspace) then
+		if sound.Looped or sound.RollOffMaxDistance >= 120 or sound.Parent == workspace or (sound.Parent and sound.Parent:IsA("Folder")) then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function muteSingleSound(sound)
+	if isMapOrAmbientSound(sound) then
+		if State.savedMapVolumes[sound] == nil then
+			State.savedMapVolumes[sound] = sound.Volume
+		end
+		pcall(function()
+			sound.Volume = 0
+		end)
+	end
+end
+
+local function stopMuteMapAudio()
+	State.muteMapAudio = false
+	if Connections.mapMuteAdded then
+		Connections.mapMuteAdded:Disconnect()
+		Connections.mapMuteAdded = nil
+	end
+	for sound, origVol in pairs(State.savedMapVolumes) do
+		if sound and sound.Parent then
+			pcall(function()
+				sound.Volume = origVol
+			end)
+		end
+	end
+	State.savedMapVolumes = {}
+	if UI and UI.muteMapBtn then
+		UI.muteMapBtn.Text = "Mute Map Audio: OFF"
+		UI.muteMapBtn.BackgroundColor3 = Color3.fromRGB(38, 42, 56)
+	end
+end
+
+local function startMuteMapAudio()
+	if State.muteMapAudio then return end
+	State.muteMapAudio = true
+	if UI and UI.muteMapBtn then
+		UI.muteMapBtn.Text = "Mute Map Audio: ON"
+		UI.muteMapBtn.BackgroundColor3 = Color3.fromRGB(0, 160, 95)
+	end
+
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("Sound") then muteSingleSound(desc) end
+	end
+	for _, desc in ipairs(SoundService:GetDescendants()) do
+		if desc:IsA("Sound") then muteSingleSound(desc) end
+	end
+
+	Connections.mapMuteAdded = game.DescendantAdded:Connect(function(desc)
+		if State.muteMapAudio and desc:IsA("Sound") then
+			task.defer(function()
+				if State.muteMapAudio then muteSingleSound(desc) end
+			end)
+		end
+	end)
+end
+
+-- ==========================================
+-- UI BUILDER
+-- ==========================================
+local function makeDraggable(frame, dragHandle, clickCallback)
+	local dragging = false
+	local moved = false
+	local dragInput, dragStart, startPos
+
+	local function update(input)
+		local delta = input.Position - dragStart
+		if delta.Magnitude > 6 then moved = true end
+		frame.Position = UDim2.new(
+			startPos.X.Scale,
+			startPos.X.Offset + delta.X,
+			startPos.Y.Scale,
+			startPos.Y.Offset + delta.Y
+		)
+	end
+
+	dragHandle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			moved = false
+			dragStart = input.Position
+			startPos = frame.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					if not moved and clickCallback then clickCallback() end
+				end
+			end)
+		end
+	end)
+
+	dragHandle.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if input == dragInput and dragging then update(input) end
+	end)
+end
+
+local function createSwordIcon(parent)
+	local blade = Instance.new("Frame", parent)
+	blade.Name = "SwordBlade"
+	blade.Size = UDim2.new(0, 4, 0, 22)
+	blade.Position = UDim2.new(0.5, -2, 0.5, -14)
+	blade.Rotation = 45
+	blade.BackgroundColor3 = Color3.fromRGB(235, 240, 255)
+	blade.BorderSizePixel = 0
+	Instance.new("UICorner", blade).CornerRadius = UDim.new(1, 0)
+
+	local guard = Instance.new("Frame", parent)
+	guard.Name = "SwordGuard"
+	guard.Size = UDim2.new(0, 14, 0, 3)
+	guard.Position = UDim2.new(0.5, -7, 0.5, 1)
+	guard.Rotation = 45
+	guard.BackgroundColor3 = Color3.fromRGB(255, 195, 65)
+	guard.BorderSizePixel = 0
+	Instance.new("UICorner", guard).CornerRadius = UDim.new(1, 0)
+
+	local grip = Instance.new("Frame", parent)
+	grip.Name = "SwordGrip"
+	grip.Size = UDim2.new(0, 3, 0, 7)
+	grip.Position = UDim2.new(0.5, -1.5, 0.5, 4)
+	grip.Rotation = 45
+	grip.BackgroundColor3 = Color3.fromRGB(165, 105, 55)
+	grip.BorderSizePixel = 0
+	Instance.new("UICorner", grip).CornerRadius = UDim.new(1, 0)
+end
+
+local function createButton(parent, name, yPos, text, bgColor)
+	local btn = Instance.new("TextButton", parent)
+	btn.Name = name
+	btn.Size = UDim2.new(1, -12, 0, 34)
+	btn.Position = UDim2.new(0, 4, 0, yPos)
+	btn.BackgroundColor3 = bgColor
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 12
+	btn.Text = text
+	btn.Active = true
+	btn.AutoButtonColor = true
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+	return btn
+end
+
+local function createInputRow(parent, yPos, labelText, defaultVal, valueColor)
+	local row = Instance.new("Frame", parent)
+	row.Size = UDim2.new(1, -12, 0, 36)
+	row.Position = UDim2.new(0, 4, 0, yPos)
+	row.BackgroundColor3 = Color3.fromRGB(30, 33, 45)
+	row.BorderSizePixel = 0
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 10)
+
+	local label = Instance.new("TextLabel", row)
+	label.Size = UDim2.new(0.54, 0, 1, 0)
+	label.Position = UDim2.new(0, 8, 0, 0)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = Color3.fromRGB(220, 225, 240)
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 11
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Text = labelText
+
+	local box = Instance.new("TextBox", row)
+	box.Size = UDim2.new(0.4, 0, 0, 26)
+	box.Position = UDim2.new(0.56, 0, 0.5, -13)
+	box.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
+	box.TextColor3 = valueColor
+	box.Font = Enum.Font.GothamBold
+	box.TextSize = 12
+	box.Text = tostring(defaultVal)
+	box.ClearTextOnFocus = false
+	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 8)
+
+	return box
+end
+
+local function createStepperRow(parent, yPos, labelText, defaultVal, valueColor)
+	local row = Instance.new("Frame", parent)
+	row.Size = UDim2.new(1, -12, 0, 36)
+	row.Position = UDim2.new(0, 4, 0, yPos)
+	row.BackgroundColor3 = Color3.fromRGB(30, 33, 45)
+	row.BorderSizePixel = 0
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 10)
+
+	local label = Instance.new("TextLabel", row)
+	label.Size = UDim2.new(0.36, 0, 1, 0)
+	label.Position = UDim2.new(0, 8, 0, 0)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = Color3.fromRGB(220, 225, 240)
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 11
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Text = labelText
+
+	local minusBtn = Instance.new("TextButton", row)
+	minusBtn.Size = UDim2.new(0, 24, 0, 24)
+	minusBtn.Position = UDim2.new(0.36, 0, 0.5, -12)
+	minusBtn.BackgroundColor3 = Color3.fromRGB(48, 52, 70)
+	minusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	minusBtn.Font = Enum.Font.GothamBold
+	minusBtn.TextSize = 14
+	minusBtn.Text = "-"
+	Instance.new("UICorner", minusBtn).CornerRadius = UDim.new(0, 6)
+
+	local box = Instance.new("TextBox", row)
+	box.Size = UDim2.new(0, 48, 0, 24)
+	box.Position = UDim2.new(0.36, 27, 0.5, -12)
+	box.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
+	box.TextColor3 = valueColor
+	box.Font = Enum.Font.GothamBold
+	box.TextSize = 11
+	box.Text = tostring(defaultVal)
+	box.ClearTextOnFocus = false
+	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 6)
+
+	local plusBtn = Instance.new("TextButton", row)
+	plusBtn.Size = UDim2.new(0, 24, 0, 24)
+	plusBtn.Position = UDim2.new(0.36, 78, 0.5, -12)
+	plusBtn.BackgroundColor3 = Color3.fromRGB(48, 52, 70)
+	plusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	plusBtn.Font = Enum.Font.GothamBold
+	plusBtn.TextSize = 14
+	plusBtn.Text = "+"
+	Instance.new("UICorner", plusBtn).CornerRadius = UDim.new(0, 6)
+
+	return minusBtn, box, plusBtn
+end
+
+local function createScrollPage(parent, canvasHeight, visible)
+	local scroll = Instance.new("ScrollingFrame", parent)
+	scroll.Size = UDim2.new(1, -8, 1, -72)
+	scroll.Position = UDim2.new(0, 4, 0, 68)
+	scroll.BackgroundTransparency = 1
+	scroll.BorderSizePixel = 0
+	scroll.ScrollBarThickness = 4
+	scroll.ScrollBarImageColor3 = Color3.fromRGB(110, 120, 155)
+	scroll.CanvasSize = UDim2.new(0, 0, 0, canvasHeight)
+	scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+	scroll.Active = true
+	scroll.Visible = visible
+	return scroll
+end
+
+local function createGui()
+	local guiParent = player:FindFirstChildOfClass("PlayerGui") or player:WaitForChild("PlayerGui", 10)
+	if not guiParent then return nil end
+
+	local old = guiParent:FindFirstChild("UnifiedControlUI")
+	if old then old:Destroy() end
+
+	local screenGui = Instance.new("ScreenGui", guiParent)
+	screenGui.Name = "UnifiedControlUI"
+	screenGui.ResetOnSpawn = false
+	screenGui.IgnoreGuiInset = true
+	screenGui.DisplayOrder = 9999
+
+	local toggleCircle = Instance.new("ImageButton", screenGui)
+	toggleCircle.Name = "SwordToggleBtn"
+	toggleCircle.Size = UDim2.new(0, 50, 0, 50)
+	toggleCircle.Position = UDim2.new(1, -264, 0.5, -110)
+	toggleCircle.BackgroundColor3 = Color3.fromRGB(28, 31, 42)
+	toggleCircle.BorderSizePixel = 0
+	toggleCircle.Active = true
+	toggleCircle.AutoButtonColor = true
+	Instance.new("UICorner", toggleCircle).CornerRadius = UDim.new(1, 0)
+
+	local circleStroke = Instance.new("UIStroke", toggleCircle)
+	circleStroke.Color = Color3.fromRGB(255, 195, 65)
+	circleStroke.Thickness = 1.5
+	createSwordIcon(toggleCircle)
+
+	local mainFrame = Instance.new("Frame", screenGui)
+	mainFrame.Name = "MainMenu"
+	mainFrame.Size = UDim2.new(0, 206, 0, 250)
+	mainFrame.Position = UDim2.new(1, -214, 0.5, -110)
+	mainFrame.BackgroundColor3 = Color3.fromRGB(22, 24, 32)
+	mainFrame.BorderSizePixel = 0
+	mainFrame.Active = true
+	Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 14)
+
+	local mainStroke = Instance.new("UIStroke", mainFrame)
+	mainStroke.Color = Color3.fromRGB(58, 64, 86)
+	mainStroke.Thickness = 1.2
+
+	local header = Instance.new("Frame", mainFrame)
+	header.Name = "Header"
+	header.Size = UDim2.new(1, 0, 0, 34)
+	header.BackgroundColor3 = Color3.fromRGB(32, 35, 47)
+	header.BorderSizePixel = 0
+	header.Active = true
+	Instance.new("UICorner", header).CornerRadius = UDim.new(0, 14)
+
+	local headerFix = Instance.new("Frame", header)
+	headerFix.Size = UDim2.new(1, 0, 0, 12)
+	headerFix.Position = UDim2.new(0, 0, 1, -12)
+	headerFix.BackgroundColor3 = Color3.fromRGB(32, 35, 47)
+	headerFix.BorderSizePixel = 0
+
+	local titleLabel = Instance.new("TextLabel", header)
+	titleLabel.Size = UDim2.new(1, -16, 1, 0)
+	titleLabel.Position = UDim2.new(0, 12, 0, 0)
+	titleLabel.BackgroundTransparency = 1
+	titleLabel.TextColor3 = Color3.fromRGB(235, 238, 248)
+	titleLabel.Font = Enum.Font.GothamBold
+	titleLabel.TextSize = 13
+	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+	titleLabel.Text = "Control Menu"
+
+	makeDraggable(mainFrame, header)
+
+	-- 3-Tab Navigation Bar: Main | TP | Tween
+	local tabBar = Instance.new("Frame", mainFrame)
+	tabBar.Name = "TabBar"
+	tabBar.Size = UDim2.new(1, -12, 0, 26)
+	tabBar.Position = UDim2.new(0, 6, 0, 38)
+	tabBar.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
+	tabBar.BorderSizePixel = 0
+	Instance.new("UICorner", tabBar).CornerRadius = UDim.new(0, 8)
+
+	local function createTabBtn(index, text, active)
+		local btn = Instance.new("TextButton", tabBar)
+		btn.Size = UDim2.new(0.333, -2, 1, -4)
+		btn.Position = UDim2.new((index - 1) * 0.333, 2, 0, 2)
+		btn.BackgroundColor3 = active and Color3.fromRGB(48, 82, 152) or Color3.fromRGB(26, 29, 38)
+		btn.TextColor3 = active and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(175, 182, 205)
+		btn.Font = Enum.Font.GothamBold
+		btn.TextSize = 11
+		btn.Text = text
+		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+		return btn
+	end
+
+	local mainTabBtn = createTabBtn(1, "Main", true)
+	local tpTabBtn = createTabBtn(2, "TP", false)
+	local tweenTabBtn = createTabBtn(3, "Tween", false)
+
+	-- PAGE 1: MAIN (Inf Jump, Mute Map Audio, Auto Skills E & R, Rejoin)
+	local mainScroll = createScrollPage(mainFrame, 200, true)
+	local infJumpBtn = createButton(mainScroll, "InfJumpBtn", 4, "Inf Jump: OFF", Color3.fromRGB(38, 42, 56))
+	local muteMapBtn = createButton(mainScroll, "MuteMapBtn", 42, "Mute Map Audio: OFF", Color3.fromRGB(38, 42, 56))
+	local skillEBtn = createButton(mainScroll, "SkillEBtn", 80, "Auto Skill E: OFF", Color3.fromRGB(38, 42, 56))
+	local skillRBtn = createButton(mainScroll, "SkillRBtn", 118, "Auto Skill R: OFF", Color3.fromRGB(38, 42, 56))
+	local rejoinBtn = createButton(mainScroll, "RejoinBtn", 156, "Rejoin Server", Color3.fromRGB(170, 55, 55))
+
+	-- PAGE 2: TP (6 SLOTS + AUTO LOOP + DELAY)
+	local tpScroll = createScrollPage(mainFrame, 316, false)
+	local tpDelayBox = createInputRow(tpScroll, 4, "TP Delay (s)", State.tpDelay, Color3.fromRGB(120, 225, 255))
+	local autoTpBtn = createButton(tpScroll, "AutoTpBtn", 44, "Auto TP 1->6: OFF", Color3.fromRGB(38, 42, 56))
+
+	local tpSlotButtons = {}
+	for i = 1, 6 do
+		local yPos = 84 + ((i - 1) * 38)
+		local row = Instance.new("Frame", tpScroll)
+		row.Size = UDim2.new(1, -12, 0, 34)
+		row.Position = UDim2.new(0, 4, 0, yPos)
+		row.BackgroundTransparency = 1
+
+		local saveBtn = Instance.new("TextButton", row)
+		saveBtn.Size = UDim2.new(0.49, -2, 1, 0)
+		saveBtn.BackgroundColor3 = Color3.fromRGB(48, 82, 152)
+		saveBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		saveBtn.Font = Enum.Font.GothamBold
+		saveBtn.TextSize = 11
+		saveBtn.Text = State.tpSavedCFrames[i] and ("Saved " .. i) or ("Save " .. i)
+		Instance.new("UICorner", saveBtn).CornerRadius = UDim.new(0, 8)
+
+		local goBtn = Instance.new("TextButton", row)
+		goBtn.Size = UDim2.new(0.49, -2, 1, 0)
+		goBtn.Position = UDim2.new(0.51, 2, 0, 0)
+		goBtn.BackgroundColor3 = Color3.fromRGB(64, 68, 88)
+		goBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		goBtn.Font = Enum.Font.GothamBold
+		goBtn.TextSize = 11
+		goBtn.Text = "TP " .. i
+		Instance.new("UICorner", goBtn).CornerRadius = UDim.new(0, 8)
+
+		tpSlotButtons[i] = { saveBtn = saveBtn, goBtn = goBtn }
+	end
+
+	-- PAGE 3: TWEEN (Auto Press, Wait No Enemies + Radius, 10 Slots)
+	local tweenScroll = createScrollPage(mainFrame, 622, false)
+	local autoPressBtn = createButton(tweenScroll, "AutoPressBtn", 4, "Auto Press: OFF", Color3.fromRGB(38, 42, 56))
+	local safeTweenBtn = createButton(tweenScroll, "SafeTweenBtn", 42, "Wait No Enemies: OFF", Color3.fromRGB(38, 42, 56))
+	local safeRadiusBox = createInputRow(tweenScroll, 80, "Enemy Check Dist", State.safeRadius, Color3.fromRGB(255, 165, 110))
+	local twMinusBtn, twSpeedBox, twPlusBtn = createStepperRow(tweenScroll, 120, "Speed", State.tweenSpeed, Color3.fromRGB(255, 225, 110))
+	local twDelayBox = createInputRow(tweenScroll, 160, "Tween Delay (s)", State.tweenDelay, Color3.fromRGB(120, 225, 255))
+	local autoTweenBtn = createButton(tweenScroll, "AutoTweenBtn", 200, "Auto Tween 1->10: OFF", Color3.fromRGB(38, 42, 56))
+
+	local tweenSlotButtons = {}
+	for i = 1, 10 do
+		local yPos = 240 + ((i - 1) * 38)
+		local row = Instance.new("Frame", tweenScroll)
+		row.Size = UDim2.new(1, -12, 0, 34)
+		row.Position = UDim2.new(0, 4, 0, yPos)
+		row.BackgroundTransparency = 1
+
+		local saveBtn = Instance.new("TextButton", row)
+		saveBtn.Size = UDim2.new(0.49, -2, 1, 0)
+		saveBtn.BackgroundColor3 = Color3.fromRGB(48, 82, 152)
+		saveBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		saveBtn.Font = Enum.Font.GothamBold
+		saveBtn.TextSize = 11
+		saveBtn.Text = State.tweenSavedCFrames[i] and ("Saved " .. i) or ("Save " .. i)
+		Instance.new("UICorner", saveBtn).CornerRadius = UDim.new(0, 8)
+
+		local goBtn = Instance.new("TextButton", row)
+		goBtn.Size = UDim2.new(0.49, -2, 1, 0)
+		goBtn.Position = UDim2.new(0.51, 2, 0, 0)
+		goBtn.BackgroundColor3 = Color3.fromRGB(64, 68, 88)
+		goBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		goBtn.Font = Enum.Font.GothamBold
+		goBtn.TextSize = 11
+		goBtn.Text = "Tween " .. i
+		Instance.new("UICorner", goBtn).CornerRadius = UDim.new(0, 8)
+
+		tweenSlotButtons[i] = { saveBtn = saveBtn, goBtn = goBtn }
+	end
+
+	local function switchTab(target)
+		mainScroll.Visible = (target == "main")
+		tpScroll.Visible = (target == "tp")
+		tweenScroll.Visible = (target == "tween")
+
+		mainTabBtn.BackgroundColor3 = (target == "main") and Color3.fromRGB(48, 82, 152) or Color3.fromRGB(26, 29, 38)
+		mainTabBtn.TextColor3 = (target == "main") and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(175, 182, 205)
+
+		tpTabBtn.BackgroundColor3 = (target == "tp") and Color3.fromRGB(48, 82, 152) or Color3.fromRGB(26, 29, 38)
+		tpTabBtn.TextColor3 = (target == "tp") and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(175, 182, 205)
+
+		tweenTabBtn.BackgroundColor3 = (target == "tween") and Color3.fromRGB(48, 82, 152) or Color3.fromRGB(26, 29, 38)
+		tweenTabBtn.TextColor3 = (target == "tween") and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(175, 182, 205)
+	end
+
+	mainTabBtn.MouseButton1Click:Connect(function() switchTab("main") end)
+	tpTabBtn.MouseButton1Click:Connect(function() switchTab("tp") end)
+	tweenTabBtn.MouseButton1Click:Connect(function() switchTab("tween") end)
+
+	makeDraggable(toggleCircle, toggleCircle, function()
+		mainFrame.Visible = not mainFrame.Visible
+	end)
+
+	return {
+		screenGui = screenGui,
+		mainFrame = mainFrame,
+		toggleCircle = toggleCircle,
+		infJumpBtn = infJumpBtn,
+		muteMapBtn = muteMapBtn,
+		skillEBtn = skillEBtn,
+		skillRBtn = skillRBtn,
+		rejoinBtn = rejoinBtn,
+		tpDelayBox = tpDelayBox,
+		autoTpBtn = autoTpBtn,
+		tpSlotButtons = tpSlotButtons,
+		autoPressBtn = autoPressBtn,
+		safeTweenBtn = safeTweenBtn,
+		safeRadiusBox = safeRadiusBox,
+		twMinusBtn = twMinusBtn,
+		twPlusBtn = twPlusBtn,
+		twSpeedBox = twSpeedBox,
+		twDelayBox = twDelayBox,
+		autoTweenBtn = autoTweenBtn,
+		tweenSlotButtons = tweenSlotButtons
+	}
+end
+
+-- ==========================================
+-- MAIN TAB CONTROLLERS
+-- ==========================================
+local function stopInfJump()
+	State.infJump = false
+	if Connections.infJump then
+		Connections.infJump:Disconnect()
+		Connections.infJump = nil
+	end
+	if UI and UI.infJumpBtn then
+		UI.infJumpBtn.Text = "Inf Jump: OFF"
+		UI.infJumpBtn.BackgroundColor3 = Color3.fromRGB(38, 42, 56)
+	end
+end
+
+local function startInfJump()
+	State.infJump = true
+	if UI and UI.infJumpBtn then
+		UI.infJumpBtn.Text = "Inf Jump: ON"
+		UI.infJumpBtn.BackgroundColor3 = Color3.fromRGB(0, 160, 95)
+	end
+	if Connections.infJump then Connections.infJump:Disconnect() end
+	Connections.infJump = UserInputService.JumpRequest:Connect(function()
+		if not State.infJump then return end
+		local hum = getHumanoid()
+		if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+	end)
+end
+
+local function updateSkillsLoop()
+	if not State.autoSkillE and not State.autoSkillR then
+		if Connections.autoSkills then
+			Connections.autoSkills:Disconnect()
+			Connections.autoSkills = nil
+		end
+		return
+	end
+
+	if Connections.autoSkills then return end
+
+	local skillTimer = 0
+	Connections.autoSkills = RunService.Heartbeat:Connect(function(dt)
+		if not State.autoSkillE and not State.autoSkillR then return end
+		skillTimer += dt
+		if skillTimer >= 0.45 then
+			skillTimer = 0
+			if State.autoSkillE then triggerKeySkill("E") end
+			if State.autoSkillR then triggerKeySkill("R") end
+		end
+	end)
+end
+
+local function toggleSkill(letter)
+	if letter == "E" then
+		State.autoSkillE = not State.autoSkillE
+		if UI and UI.skillEBtn then
+			UI.skillEBtn.Text = State.autoSkillE and "Auto Skill E: ON" or "Auto Skill E: OFF"
+			UI.skillEBtn.BackgroundColor3 = State.autoSkillE and Color3.fromRGB(0, 160, 95) or Color3.fromRGB(38, 42, 56)
+		end
+	else
+		State.autoSkillR = not State.autoSkillR
+		if UI and UI.skillRBtn then
+			UI.skillRBtn.Text = State.autoSkillR and "Auto Skill R: ON" or "Auto Skill R: OFF"
+			UI.skillRBtn.BackgroundColor3 = State.autoSkillR and Color3.fromRGB(0, 160, 95) or Color3.fromRGB(38, 42, 56)
+		end
+	end
+	updateSkillsLoop()
+end
+
+local function rejoinServer()
+	pcall(function()
+		if #Players:GetPlayers() <= 1 then
+			TeleportService:Teleport(game.PlaceId, player)
+		else
+			TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
+		end
+	end)
+end
+
+-- ==========================================
+-- TP TAB CONTROLLERS (6 SLOTS)
+-- ==========================================
+local function saveTpPosition(slot, btn)
+	local root = getRoot()
+	if not root then return end
+	State.tpSavedCFrames[slot] = root.CFrame
+	if btn then
+		btn.Text = "Saved " .. slot
+		btn.BackgroundColor3 = Color3.fromRGB(0, 150, 90)
+		task.delay(0.35, function()
+			if btn then btn.BackgroundColor3 = Color3.fromRGB(48, 82, 152) end
+		end)
+	end
+end
+
+local function teleportToSlot(slot)
+	local targetCf = State.tpSavedCFrames[slot]
+	local root = getRoot()
+	if not targetCf or not root then return false end
+
+	pcall(function()
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.CFrame = targetCf
+	end)
+	return true
+end
+
+local function hasAnyTpSlot()
+	for i = 1, 6 do
+		if State.tpSavedCFrames[i] then return true end
+	end
+	return false
+end
+
+local function stopAutoTpLoop()
+	State.autoTpLoop = false
+	if UI and UI.autoTpBtn then
+		UI.autoTpBtn.Text = "Auto TP 1->6: OFF"
+		UI.autoTpBtn.BackgroundColor3 = Color3.fromRGB(38, 42, 56)
+	end
+end
+
+local function startAutoTpLoop()
+	if State.autoTpLoop or not hasAnyTpSlot() then return end
+
+	State.autoTpLoop = true
+	if UI and UI.autoTpBtn then
+		UI.autoTpBtn.Text = "Auto TP 1->6: ON"
+		UI.autoTpBtn.BackgroundColor3 = Color3.fromRGB(0, 160, 95)
+	end
+
+	task.spawn(function()
+		while State.autoTpLoop do
+			if not hasAnyTpSlot() then
+				stopAutoTpLoop()
+				break
+			end
+			for i = 1, 6 do
+				if not State.autoTpLoop then break end
+				if State.tpSavedCFrames[i] then
+					teleportToSlot(i)
+					local elapsed = 0
+					while State.autoTpLoop and elapsed < State.tpDelay do
+						elapsed += task.wait(0.1)
+					end
+				end
+			end
+			task.wait(0.05)
+		end
+	end)
+end
+
+-- ==========================================
+-- TWEEN TAB CONTROLLERS (AUTO PRESS + SAFE CHECK + 10 SLOTS)
+-- ==========================================
+local function triggerNearbyInteractables()
+	local root = getRoot()
+	if not root then return end
+	local rootPos = root.Position
+
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if not State.autoPress then break end
+		if desc:IsA("ProximityPrompt") and desc.Enabled then
+			local targetPos = getObjectPosition(desc.Parent)
+			local maxDist = (desc.MaxActivationDistance or 10) + 4
+			if targetPos and (targetPos - rootPos).Magnitude <= maxDist then
+				pcall(function()
+					if fireproximityprompt then
+						fireproximityprompt(desc)
+					else
+						desc:InputHoldBegin()
+						task.wait(desc.HoldDuration or 0)
+						desc:InputHoldEnd()
+					end
+				end)
+			end
+		elseif desc:IsA("ClickDetector") then
+			local targetPos = getObjectPosition(desc.Parent)
+			local maxDist = (desc.MaxActivationDistance or 32)
+			if targetPos and (targetPos - rootPos).Magnitude <= maxDist then
+				pcall(function()
+					if fireclickdetector then fireclickdetector(desc) end
+				end)
+			end
+		end
+	end
+end
+
+local function stopAutoPress()
+	State.autoPress = false
+	if Connections.autoPress then
+		Connections.autoPress:Disconnect()
+		Connections.autoPress = nil
+	end
+	if UI and UI.autoPressBtn then
+		UI.autoPressBtn.Text = "Auto Press: OFF"
+		UI.autoPressBtn.BackgroundColor3 = Color3.fromRGB(38, 42, 56)
+	end
+end
+
+local function startAutoPress()
+	State.autoPress = true
+	if UI and UI.autoPressBtn then
+		UI.autoPressBtn.Text = "Auto Press: ON"
+		UI.autoPressBtn.BackgroundColor3 = Color3.fromRGB(0, 160, 95)
+	end
+	if Connections.autoPress then Connections.autoPress:Disconnect() end
+
+	local elapsed = 0
+	Connections.autoPress = RunService.Heartbeat:Connect(function(dt)
+		if not State.autoPress then return end
+		elapsed += dt
+		if elapsed >= 0.4 then
+			elapsed = 0
+			triggerNearbyInteractables()
+		end
+	end)
+end
+
+local function toggleWaitNoEnemies()
+	State.waitNoEnemies = not State.waitNoEnemies
+	if UI and UI.safeTweenBtn then
+		UI.safeTweenBtn.Text = State.waitNoEnemies and "Wait No Enemies: ON" or "Wait No Enemies: OFF"
+		UI.safeTweenBtn.BackgroundColor3 = State.waitNoEnemies and Color3.fromRGB(0, 160, 95) or Color3.fromRGB(38, 42, 56)
+	end
+end
+
+local function cancelCurrentTween()
+	if State.activeTween then
+		pcall(function() State.activeTween:Cancel() end)
+		State.activeTween = nil
+	end
+	State.isTweening = false
+end
+
+local function saveTweenPosition(slot, btn)
+	local root = getRoot()
+	if not root then return end
+	State.tweenSavedCFrames[slot] = root.CFrame
+	if btn then
+		btn.Text = "Saved " .. slot
+		btn.BackgroundColor3 = Color3.fromRGB(0, 150, 90)
+		task.delay(0.35, function()
+			if btn then btn.BackgroundColor3 = Color3.fromRGB(48, 82, 152) end
+		end)
+	end
+end
+
+local function waitUntilSafeToTween(checkAutoFlag)
+	if not State.waitNoEnemies then return true end
+	while hasNearbyEnemies(State.safeRadius) do
+		if checkAutoFlag and not State.autoTween then
+			return false
+		end
+		task.wait(0.25)
+	end
+	return true
+end
+
+local function tweenToSlot(slot, yieldUntilDone)
+	local targetCf = State.tweenSavedCFrames[slot]
+	local root = getRoot()
+	if not targetCf or not root then return false end
+
+	if not waitUntilSafeToTween(yieldUntilDone) then
+		return false
+	end
+
+	root = getRoot()
+	if not root then return false end
+
+	cancelCurrentTween()
+
+	local distance = (root.Position - targetCf.Position).Magnitude
+	local duration = math.max(distance / math.max(State.tweenSpeed, 1), 0.05)
+
+	State.isTweening = true
+	local info = TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out)
+	local tw = TweenService:Create(root, info, { CFrame = targetCf })
+	State.activeTween = tw
+
+	local completed = false
+	tw.Completed:Connect(function()
+		completed = true
+		if State.activeTween == tw then
+			State.activeTween = nil
+			State.isTweening = false
+		end
+	end)
+
+	tw:Play()
+
+	if yieldUntilDone then
+		while not completed and State.autoTween do
+			local currentRoot = getRoot()
+			if not currentRoot then
+				cancelCurrentTween()
+				return false
+			end
+			currentRoot.AssemblyLinearVelocity = Vector3.zero
+			task.wait(0.05)
+		end
+	end
+
+	return true
+end
+
+local function stopAutoTween()
+	State.autoTween = false
+	cancelCurrentTween()
+	if UI and UI.autoTweenBtn then
+		UI.autoTweenBtn.Text = "Auto Tween 1->10: OFF"
+		UI.autoTweenBtn.BackgroundColor3 = Color3.fromRGB(38, 42, 56)
+	end
+end
+
+local function hasAnyTweenSlot()
+	for i = 1, 10 do
+		if State.tweenSavedCFrames[i] then return true end
+	end
+	return false
+end
+
+local function startAutoTween()
+	if State.autoTween or not hasAnyTweenSlot() then return end
+
+	State.autoTween = true
+	if UI and UI.autoTweenBtn then
+		UI.autoTweenBtn.Text = "Auto Tween 1->10: ON"
+		UI.autoTweenBtn.BackgroundColor3 = Color3.fromRGB(0, 160, 95)
+	end
+
+	task.spawn(function()
+		while State.autoTween do
+			if not hasAnyTweenSlot() then
+				stopAutoTween()
+				break
+			end
+			for i = 1, 10 do
+				if not State.autoTween then break end
+				if State.tweenSavedCFrames[i] then
+					tweenToSlot(i, true)
+					if not State.autoTween then break end
+
+					local elapsed = 0
+					while State.autoTween and elapsed < State.tweenDelay do
+						elapsed += task.wait(0.1)
+					end
+				end
+			end
+			task.wait(0.05)
+		end
+	end)
+end
+
+-- ==========================================
+-- BINDING & RESPAWN HANDLER
+-- ==========================================
+local function bindControls()
+	if not UI then return end
+
+	-- Main Tab
+	UI.infJumpBtn.MouseButton1Click:Connect(function()
+		pcall(function() if State.infJump then stopInfJump() else startInfJump() end end)
+	end)
+
+	UI.muteMapBtn.MouseButton1Click:Connect(function()
+		pcall(function() if State.muteMapAudio then stopMuteMapAudio() else startMuteMapAudio() end end)
+	end)
+
+	UI.skillEBtn.MouseButton1Click:Connect(function() pcall(function() toggleSkill("E") end) end)
+	UI.skillRBtn.MouseButton1Click:Connect(function() pcall(function() toggleSkill("R") end) end)
+
+	UI.rejoinBtn.MouseButton1Click:Connect(function()
+		rejoinServer()
+	end)
+
+	-- TP Tab
+	UI.tpDelayBox.FocusLost:Connect(function()
+		local num = tonumber(UI.tpDelayBox.Text)
+		if num and num >= 0 then
+			State.tpDelay = num
+		else
+			UI.tpDelayBox.Text = tostring(State.tpDelay)
+		end
+	end)
+
+	UI.autoTpBtn.MouseButton1Click:Connect(function()
+		pcall(function() if State.autoTpLoop then stopAutoTpLoop() else startAutoTpLoop() end end)
+	end)
+
+	for i = 1, 6 do
+		local slotBtns = UI.tpSlotButtons[i]
+		slotBtns.saveBtn.MouseButton1Click:Connect(function()
+			pcall(function() saveTpPosition(i, slotBtns.saveBtn) end)
+		end)
+		slotBtns.goBtn.MouseButton1Click:Connect(function()
+			pcall(function()
+				if State.autoTpLoop then stopAutoTpLoop() end
+				teleportToSlot(i)
+			end)
+		end)
+	end
+
+	-- Tween Tab
+	UI.autoPressBtn.MouseButton1Click:Connect(function()
+		pcall(function() if State.autoPress then stopAutoPress() else startAutoPress() end end)
+	end)
+
+	UI.safeTweenBtn.MouseButton1Click:Connect(function()
+		pcall(function() toggleWaitNoEnemies() end)
+	end)
+
+	UI.safeRadiusBox.FocusLost:Connect(function()
+		local num = tonumber(UI.safeRadiusBox.Text)
+		if num and num > 0 then
+			State.safeRadius = num
+		else
+			UI.safeRadiusBox.Text = tostring(State.safeRadius)
+		end
+	end)
+
+	UI.twMinusBtn.MouseButton1Click:Connect(function()
+		State.tweenSpeed = math.max(5, State.tweenSpeed - 10)
+		UI.twSpeedBox.Text = tostring(State.tweenSpeed)
+	end)
+
+	UI.twPlusBtn.MouseButton1Click:Connect(function()
+		State.tweenSpeed += 10
+		UI.twSpeedBox.Text = tostring(State.tweenSpeed)
+	end)
+
+	UI.twSpeedBox.FocusLost:Connect(function()
+		local num = tonumber(UI.twSpeedBox.Text)
+		if num and num > 0 then
+			State.tweenSpeed = num
+		else
+			UI.twSpeedBox.Text = tostring(State.tweenSpeed)
+		end
+	end)
+
+	UI.twDelayBox.FocusLost:Connect(function()
+		local num = tonumber(UI.twDelayBox.Text)
+		if num and num >= 0 then
+			State.tweenDelay = num
+		else
+			UI.twDelayBox.Text = tostring(State.tweenDelay)
+		end
+	end)
+
+	UI.autoTweenBtn.MouseButton1Click:Connect(function()
+		pcall(function() if State.autoTween then stopAutoTween() else startAutoTween() end end)
+	end)
+
+	for i = 1, 10 do
+		local slotBtns = UI.tweenSlotButtons[i]
+		slotBtns.saveBtn.MouseButton1Click:Connect(function()
+			pcall(function() saveTweenPosition(i, slotBtns.saveBtn) end)
+		end)
+		slotBtns.goBtn.MouseButton1Click:Connect(function()
+			pcall(function()
+				if State.autoTween then stopAutoTween() end
+				task.spawn(function()
+					tweenToSlot(i, false)
+				end)
+			end)
+		end)
+	end
+end
+
+initAlwaysOnProtections()
+UI = createGui()
+bindControls()
+
+player.CharacterAdded:Connect(function()
+	local wasInfJump = State.infJump
+	local wasAutoPress = State.autoPress
+
+	stopAutoTpLoop()
+	stopAutoTween()
+	stopInfJump()
+	stopAutoPress()
+	State.cachedSkillButtons = { E = nil, R = nil }
+
+	task.wait(0.5)
+	UI = createGui()
+	bindControls()
+
+	if wasInfJump then startInfJump() end
+	if wasAutoPress then startAutoPress() end
+
+	if State.muteMapAudio and UI and UI.muteMapBtn then
+		UI.muteMapBtn.Text = "Mute Map Audio: ON"
+		UI.muteMapBtn.BackgroundColor3 = Color3.fromRGB(0, 160, 95)
+	end
+	if State.waitNoEnemies and UI and UI.safeTweenBtn then
+		UI.safeTweenBtn.Text = "Wait No Enemies: ON"
+		UI.safeTweenBtn.BackgroundColor3 = Color3.fromRGB(0, 160, 95)
+	end
+	if State.autoSkillE and UI and UI.skillEBtn then
+		UI.skillEBtn.Text = "Auto Skill E: ON"
+		UI.skillEBtn.BackgroundColor3 = Color3.fromRGB(0, 160, 95)
+	end
+	if State.autoSkillR and UI and UI.skillRBtn then
+		UI.skillRBtn.Text = "Auto Skill R: ON"
+		UI.skillRBtn.BackgroundColor3 = Color3.fromRGB(0, 160, 95)
+	end
+end)
